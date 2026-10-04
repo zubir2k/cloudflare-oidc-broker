@@ -54,8 +54,69 @@ function addCorsHeaders(response: Response, allowedOrigin?: string): Response {
   });
 }
 
+// ----------------------------------------------------------------
+// Audit log helper — 90-day retention, never breaks auth flow
+// ----------------------------------------------------------------
+type WaitCtx = { waitUntil(p: Promise<unknown>): void };
+
+// Strip control chars (log-line forgery) and cap length of request-derived fields
+const clean = (v?: string, max = 128) =>
+  v ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max) : v;
+
+async function logEvent(env: Env, request: Request, params: {
+  event: string;
+  client_id?: string;
+  provider?: string;
+  identifier?: string;
+  username?: string;
+  status?: string;
+  detail?: string;
+  admin_email?: string;
+}) {
+  const ip      = request.headers.get('CF-Connecting-IP') || '';
+  const country = request.headers.get('CF-IPCountry') || '';
+
+  let masked = params.identifier || '';
+  if (masked.endsWith('@mydid.local')) {
+    const hash = masked.replace('@mydid.local', '');
+    masked = 'nric-' + hash.slice(0, 1) + '...' + hash.slice(-1);
+  } else if (masked.includes('@')) {
+    const [local = '', domain = ''] = masked.split('@');
+    const [domainName = '', ...tld] = domain.split('.');
+    masked = (local[0] || '') + '***@' + (domainName[0] || '') + '***' +
+             (tld.length ? '.' + tld.join('.') : '');
+  }
+
+  try {
+    await env.DB.prepare(`
+      INSERT INTO audit_logs (event, client_id, provider, identifier, username, ip, country, status, detail, admin_email)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      clean(params.event),
+      clean(params.client_id)   || null,
+      clean(params.provider)    || null,
+      clean(masked)             || null,
+      clean(params.username)    || null,
+      clean(ip)                 || null,
+      clean(country)            || null,
+      clean(params.status)      || null,
+      clean(params.detail, 256) || null,
+      clean(params.admin_email) || null
+    ).run();
+  } catch (err: any) {
+    console.error('[audit] log write failed:', err?.message);
+  }
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  // Daily retention purge (cron in wrangler.toml) - keeps it off the /api/logs read path
+  async scheduled(_controller: unknown, env: Env, ctx: WaitCtx) {
+    ctx.waitUntil(
+      env.DB.prepare("DELETE FROM audit_logs WHERE timestamp < datetime('now', '-90 days')").run()
+    );
+  },
+
+  async fetch(request: Request, env: Env, ctx: WaitCtx): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname.replace(/\/+$/, '');
     const issuer = getIssuer(request, env);
@@ -140,6 +201,10 @@ export default {
         .first<ClientRecord>();
 
       if (!client) {
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'invalid_client', client_id: clientId,
+          status: 'denied', detail: 'Client not found or inactive'
+        }));
         return addSecurityHeaders(Response.json({
           error: 'unauthorized_client',
           error_description: 'Unauthorized or inactive client_id'
@@ -148,6 +213,10 @@ export default {
 
       const allowedUris: string[] = JSON.parse(client.redirect_uris || '[]');
       if (!allowedUris.includes(redirectUri)) {
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'invalid_redirect', client_id: clientId,
+          status: 'denied', detail: `Unauthorized redirect_uri: ${redirectUri}`
+        }));
         return addSecurityHeaders(Response.json({
           error: 'invalid_request',
           error_description: 'Unauthorized redirect_uri'
@@ -300,6 +369,11 @@ export default {
         });
       } catch (err: any) {
         console.error('Upstream provider error:', err?.message);
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'login_error', client_id: session.clientId,
+          provider: sessionClient.provider, status: 'error',
+          detail: err?.message || 'Upstream identity verification failed'
+        }));
         return addSecurityHeaders(Response.json({
           error: 'server_error',
           error_description: 'Upstream identity verification failed'
@@ -318,6 +392,11 @@ export default {
         .first<UserMappingRecord>();
 
       if (!mappedUser) {
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'login_denied', client_id: session.clientId,
+          provider: sessionClient.provider, identifier: upstreamUser.email,
+          status: 'denied'
+        }));
         return new Response(renderAccessDeniedHtml(upstreamUser.email, session.redirectUri), {
           status: 403,
           headers: {
@@ -333,6 +412,12 @@ export default {
       )
         .bind(upstreamUser.sub, mappedUser.id)
         .run();
+		
+      ctx.waitUntil(logEvent(env, request, {
+        event: 'login_success', client_id: session.clientId,
+        provider: sessionClient.provider, identifier: upstreamUser.email,
+        username: mappedUser.username, status: 'success'
+      }));
 
       // Generate isolated downstream sub to prevent cross-provider collision
       const brokerSub = await generateBrokerSub(
@@ -484,6 +569,10 @@ export default {
 
       const authDataRaw = await env.SESSIONS_KV.get(`code:${code}`);
       if (!authDataRaw) {
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'token_error', client_id: clientId,
+          status: 'denied', detail: 'Code expired or invalid'
+        }));        
         return tokenResponse({
           error: 'invalid_grant',
           error_description: 'Code expired or invalid'
@@ -514,6 +603,10 @@ export default {
         }
         const isPkceValid = await verifyPkce(codeVerifier, authData.codeChallenge, authData.codeChallengeMethod || 'S256');
         if (!isPkceValid) {
+          ctx.waitUntil(logEvent(env, request, {
+            event: 'token_error', client_id: clientId,
+            status: 'denied', detail: 'PKCE verification failed'
+          }));		
           return tokenResponse({
             error: 'invalid_grant',
             error_description: 'PKCE verification failed'
@@ -574,6 +667,10 @@ export default {
 	    await env.SESSIONS_KV.put(userTokensKey, JSON.stringify(existingTokens), { expirationTtl: 3600 });
 	  }
       // RFC 6749 §5.1: Success response
+      ctx.waitUntil(logEvent(env, request, {
+        event: 'token_issued', client_id: authData.clientId,
+        username: authData.username, status: 'success'
+      }));	  
       return tokenResponse({
         access_token: accessToken,
         token_type: 'Bearer',
@@ -751,7 +848,12 @@ export default {
       }
 
       const clearCookie = 'user_session=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0';
-
+      ctx.waitUntil(logEvent(env, request, {
+        event: 'logout',
+        identifier: logoutEmail,
+        status: 'success'
+      }));
+	  
       if (postLogoutRedirectUri) {
         const allClients = await env.DB.prepare('SELECT redirect_uris FROM clients WHERE is_active = 1').all<{ redirect_uris: string }>();
         const allAllowedUris = allClients.results.flatMap(c => {
@@ -847,12 +949,20 @@ export default {
         await env.DB.prepare('INSERT OR REPLACE INTO clients (client_id, client_name, client_secret, redirect_uris, provider, require_pkce, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .bind(b.client_id.trim(), b.client_name.trim(), finalSecret, JSON.stringify(b.redirect_uris), b.provider || 'google', b.require_pkce !== undefined ? (b.require_pkce ? 1 : 0) : 1, b.is_active ? 1 : 0)
           .run();
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'client_created', client_id: b.client_id.trim(),
+          status: 'success', admin_email: accessUserEmail
+        }));	  
         return addSecurityHeaders(Response.json({ success: true }));
       }
 
       if (apiPath.startsWith('/api/clients/') && request.method === 'DELETE') {
         const id = decodeURIComponent(apiPath.replace('/api/clients/', ''));
         await env.DB.prepare('DELETE FROM clients WHERE client_id = ?').bind(id).run();
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'client_deleted', client_id: id,
+          status: 'success', admin_email: accessUserEmail
+        }));
         return addSecurityHeaders(Response.json({ success: true }));
       }
 
@@ -926,6 +1036,12 @@ export default {
 		  .bind(resolvedEmail, targetClient, b.username.trim(), (b.display_name || '').trim(), b.is_active ? 1 : 0)
 		  .run();
 
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'mapping_created', client_id: targetClient,
+          identifier: resolvedEmail, username: b.username.trim(),
+          status: 'success', admin_email: accessUserEmail
+        }));
+
 	    return addSecurityHeaders(Response.json({ success: true, email: resolvedEmail }));
 	  }
 
@@ -939,7 +1055,33 @@ export default {
           .bind(email, clientId)
           .run();
 
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'mapping_deleted', client_id: clientId,
+          identifier: email, status: 'success', admin_email: accessUserEmail
+        }));
+		
         return addSecurityHeaders(Response.json({ success: true }));
+      }
+
+      if (apiPath === '/api/logs' && request.method === 'GET') {
+        const eventFilter  = url.searchParams.get('event') || '';
+        const clientFilter = url.searchParams.get('client_id') || '';
+        const parsedLimit  = parseInt(url.searchParams.get('limit') || '200', 10);
+        const limit    = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : 200, 1), 500);
+        const beforeId = parseInt(url.searchParams.get('before_id') || '', 10);
+        const afterId  = parseInt(url.searchParams.get('after_id') || '', 10);
+
+        let query = 'SELECT * FROM audit_logs WHERE 1=1';
+        const binds: any[] = [];
+        if (eventFilter)  { query += ' AND event = ?';     binds.push(eventFilter); }
+        if (clientFilter) { query += ' AND client_id = ?'; binds.push(clientFilter); }
+        if (Number.isFinite(beforeId)) { query += ' AND id < ?'; binds.push(beforeId); }
+        if (Number.isFinite(afterId))  { query += ' AND id > ?'; binds.push(afterId); }
+        query += ' ORDER BY id DESC LIMIT ?';
+        binds.push(limit);
+
+        const logs = await env.DB.prepare(query).bind(...binds).all();
+        return addSecurityHeaders(Response.json(logs.results));
       }
 
       return addSecurityHeaders(new Response(renderAdminConsoleHtml(accessUserEmail, env.ADMIN_ROUTE_PATH), {

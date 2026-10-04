@@ -29,3 +29,25 @@ CREATE TABLE IF NOT EXISTS user_mappings (
     created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(email, client_id)
 );
+
+-- Audit logging (v2)
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp    DATETIME DEFAULT CURRENT_TIMESTAMP,
+  event        TEXT NOT NULL,
+  client_id    TEXT,
+  provider     TEXT,
+  identifier   TEXT,
+  username     TEXT,
+  ip           TEXT,
+  country      TEXT,
+  status       TEXT,
+  detail       TEXT,
+  admin_email  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON audit_logs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_logs_client    ON audit_logs(client_id);
+CREATE INDEX IF NOT EXISTS idx_logs_event     ON audit_logs(event);
+CREATE INDEX IF NOT EXISTS idx_logs_event_id  ON audit_logs(event, id);
+CREATE INDEX IF NOT EXISTS idx_logs_client_id ON audit_logs(client_id, id);

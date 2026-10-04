@@ -65,3 +65,9 @@ UPSTREAM_GOOGLE_CLIENT_ID = "<YOUR_GOOGLE_CLIENT_ID>"
 
 # Admin API token (optional — alternative auth for the admin console).
 # Secret: npx wrangler secret put ADMIN_API_TOKEN
+
+# Audit-log retention: a daily Cron Trigger runs the Worker's scheduled() handler,
+# which deletes audit_logs rows older than 90 days. 19:00 UTC = 03:00 Malaysia time.
+# Without this trigger nothing is ever purged.
+[triggers]
+crons = ["0 19 * * *"]

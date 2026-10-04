@@ -161,6 +161,7 @@ The console lets you:
 - Register and manage downstream client applications
 - Map provider accounts to local usernames (globally or per-app)
 - Suspend users or clients instantly via the kill switch
+- Review sign-in and admin activity in the audit log (terminal-style viewer)
 
 ## 🗺️ User Mappings
 
@@ -171,6 +172,22 @@ A mapping scoped to a specific `client_id` takes precedence over the global one,
 |-------|-----------|----------|--------|
 | `user@gmail.com` | `*` | `zubir` | logs in to all apps as `zubir` |
 | `user@gmail.com` | `my-nas` | `admin` | logs in to `my-nas` as `admin`, other apps as `zubir` |
+
+## 📜 Audit Logs
+
+Every sign-in, token issuance, logout, rejected request and admin change is recorded in the `audit_logs` D1 table and shown in the console's **Audit Logs** tab as a terminal-style view.
+
+- **Viewer:** grep box, event filter, live tail (polls every 5 seconds), oldest-first or newest-first ordering, UTC or local timestamps, plain-text selection for easy copying, and CSV export of the lines on screen. Older entries load as you scroll.
+- **Privacy:** identifiers are masked before they are stored (`z***@g***.com`; MyDigital ID identifiers are reduced to `nric-<first>...<last>`). Client IP addresses and country codes are stored as received.
+- **Integrity:** request-derived fields have control characters stripped and are length-capped before insert, so crafted values cannot forge extra log lines. CSV export neutralises spreadsheet formulas. Logging runs in the background (`ctx.waitUntil`) and never blocks or breaks a sign-in.
+- **Retention:** entries older than 90 days are deleted by a daily Cron Trigger (`0 19 * * *` UTC, configured under `[triggers]` in `wrangler.toml`). Without that trigger nothing is purged, so copy the block from `wrangler.toml.example`.
+
+**Upgrading an existing deployment:** `schema.sql` is idempotent, so re-run it to create the table and indexes, add the `[triggers]` block to your `wrangler.toml`, then redeploy:
+
+```bash
+npx wrangler d1 execute oidc-broker-db --remote --file=schema.sql
+npx wrangler deploy
+```
 
 ## 📂 Project Structure
 
