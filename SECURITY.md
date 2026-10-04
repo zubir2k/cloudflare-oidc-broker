@@ -123,6 +123,8 @@ Application code should not log:
 
 Debug logging should not be enabled in deployments handling real identities unless its data exposure has been reviewed and accepted.
 
+The admin audit log is the one place the reference implementation deliberately persists identity-adjacent data, in D1 for 90 days. It records event types, client and provider names, local usernames, masked identifiers (never raw email addresses or NRIC), client IPv4 addresses as received, IPv6 addresses truncated to their /64 prefix, and country codes. Deployers who cannot retain this data should adjust the retention period (the scheduled purge in `src/index.ts`) before handling real identities.
+
 ### Hashing and pseudonymisation
 
 Hashing an identifier does not automatically make it anonymous.

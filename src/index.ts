@@ -57,6 +57,28 @@ function addCorsHeaders(response: Response, allowedOrigin?: string): Response {
 // ----------------------------------------------------------------
 // Audit log helper — 90-day retention, never breaks auth flow
 // ----------------------------------------------------------------
+// Audit-log IP handling: IPv4 is stored as received. IPv6 is cut to its /64 prefix: that is the
+// per-subscriber boundary, and it drops the interface ID (which can embed a device MAC via EUI-64).
+function truncateIp(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  let addr = ip.split('%')[0].toLowerCase();                       // drop zone id (fe80::1%eth0)
+  const mapped = addr.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) return mapped[1];                                    // IPv4-mapped -> plain IPv4
+  const tail = addr.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (tail) {                                                      // embedded IPv4 -> two hex groups
+    const n = tail.slice(1).map(Number);
+    addr = addr.slice(0, tail.index) + ((n[0] << 8) | n[1]).toString(16) + ':' + ((n[2] << 8) | n[3]).toString(16);
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return '';
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? head.length !== 8 : missing < 0) return '';
+  const groups = halves.length === 2 ? [...head, ...Array(missing).fill('0'), ...rest] : head;
+  if (groups.some(g => !/^[0-9a-f]{1,4}$/.test(g))) return '';     // malformed: store nothing
+  return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
 type WaitCtx = { waitUntil(p: Promise<unknown>): void };
 
 // Strip control chars (log-line forgery) and cap length of request-derived fields
@@ -73,7 +95,7 @@ async function logEvent(env: Env, request: Request, params: {
   detail?: string;
   admin_email?: string;
 }) {
-  const ip      = request.headers.get('CF-Connecting-IP') || '';
+  const ip      = truncateIp(request.headers.get('CF-Connecting-IP') || '');
   const country = request.headers.get('CF-IPCountry') || '';
 
   let masked = params.identifier || '';
