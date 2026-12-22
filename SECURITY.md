@@ -268,7 +268,7 @@ Deployers should:
 - Review Cloudflare logs and observability settings for PII exposure
 - Avoid logging upstream tokens and raw identity claims
 - Use dedicated provider credentials for each broker deployment
-- Apply rate limiting to `/authorize`, `/callback`, `/token`, and administrative routes
+- Apply rate limiting to `/authorize`, `/callback`, `/token`, `/logout`, and administrative routes
 - Back up D1 configuration securely
 - Protect and rotate signing keys and provider secrets
 - Review all redirect URIs before approving clients

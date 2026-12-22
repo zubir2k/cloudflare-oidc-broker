@@ -4,7 +4,7 @@ import { getIssuer } from './utils/origin';
 import { getOidcConfiguration, getJwks } from './utils/oidc';
 import { verifyPkce } from './utils/pkce';
 import { generateBrokerSub } from './utils/subHash';
-import { mintDownstreamIdToken } from './utils/jwt';
+import { mintDownstreamIdToken, signSessionCookie, verifySessionCookie, getPublicKeyFromPrivate } from './utils/jwt';
 import { verifyCloudflareAccess } from './utils/access';
 import { parseClientCredentials } from './utils/clientAuth';
 import { renderAccessDeniedHtml } from './views/errorPage';
@@ -247,30 +247,27 @@ export default {
 
       let sessionAuthTime: number | undefined = undefined;
       const cookies = request.headers.get('Cookie') || '';
-      const sessionMatch = cookies.match(/user_session=([^;]+)/);
-      if (sessionMatch) {
-        try {
-          const cookieData = JSON.parse(decodeURIComponent(sessionMatch[1]));
-          const currentTime = Math.floor(Date.now() / 1000);
-          const cookieAuthTime: number | undefined = cookieData.authTime;
-          const hasSession = cookieAuthTime !== undefined;
-          const maxAgeSatisfied = maxAge !== undefined && hasSession && (currentTime - cookieAuthTime!) < maxAge;
+      const sessionMatch = cookies.match(/(?:^|;\s*)user_session=([^;]+)/);
+      const cookieData = sessionMatch
+        ? await verifySessionCookie(env.BROKER_PRIVATE_KEY_JWK, sessionMatch[1].trim(), issuer)
+        : null;
+      if (cookieData) {
+        const currentTime = Math.floor(Date.now() / 1000);
+        const cookieAuthTime = cookieData.authTime;
+        const maxAgeSatisfied = maxAge !== undefined && (currentTime - cookieAuthTime) < maxAge;
 
-          if (prompt === 'none') {
-            const sessionAccepted = maxAge !== undefined ? maxAgeSatisfied : hasSession;
-            if (!sessionAccepted) {
-              const errorUrl = new URL(redirectUri);
-              errorUrl.searchParams.set('error', 'login_required');
-              errorUrl.searchParams.set('error_description', 'User is not authenticated or session has expired');
-              if (state) errorUrl.searchParams.set('state', state);
-              return addSecurityHeaders(Response.redirect(errorUrl.toString(), 302));
-            }
-            sessionAuthTime = cookieAuthTime;
-          } else if (maxAgeSatisfied) {
-            sessionAuthTime = cookieAuthTime;
+        if (prompt === 'none') {
+          const sessionAccepted = maxAge !== undefined ? maxAgeSatisfied : true;
+          if (!sessionAccepted) {
+            const errorUrl = new URL(redirectUri);
+            errorUrl.searchParams.set('error', 'login_required');
+            errorUrl.searchParams.set('error_description', 'User is not authenticated or session has expired');
+            if (state) errorUrl.searchParams.set('state', state);
+            return addSecurityHeaders(Response.redirect(errorUrl.toString(), 302));
           }
-        } catch {
-          // Ignore cookie parse errors — treat as no session
+          sessionAuthTime = cookieAuthTime;
+        } else if (maxAgeSatisfied) {
+          sessionAuthTime = cookieAuthTime;
         }
       } else if (prompt === 'none') {
         const errorUrl = new URL(redirectUri);
@@ -471,10 +468,12 @@ export default {
         { expirationTtl: 120 }
       );
 
-      const sessionCookie = `user_session=${encodeURIComponent(JSON.stringify({
+      const sessionToken = await signSessionCookie(env.BROKER_PRIVATE_KEY_JWK, {
         email: upstreamUser.email,
-        authTime
-      }))}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=3600`;
+        authTime,
+        issuer
+      });
+      const sessionCookie = `user_session=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=3600`;
 
       if (session.responseMode === 'form_post') {
         const error = url.searchParams.get('error');
@@ -731,6 +730,7 @@ export default {
 		  const publicKey = await getPublicKeyFromPrivate(env.BROKER_PRIVATE_KEY_JWK);
 		  const { jwtVerify } = await import('jose');
 		  const { payload } = await jwtVerify(accessToken, publicKey, { issuer });
+		  if (payload.aud === 'broker-session' || (Array.isArray(payload.aud) && payload.aud.includes('broker-session'))) throw new Error('session token is not an access token');
 		  userData = {
 			sub: payload.sub as string,
 			email: payload.email as string,
@@ -821,30 +821,38 @@ export default {
 
       if (idTokenHint) {
         try {
-          const parts = idTokenHint.split('.');
-          if (parts.length === 3) {
-            const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
-            logoutEmail = payload.email as string | undefined;
-            console.log(`[Logout] Extracted email from id_token_hint: ${logoutEmail}`);
+          const publicKey = await getPublicKeyFromPrivate(env.BROKER_PRIVATE_KEY_JWK);
+          const { compactVerify } = await import('jose');
+          const { payload } = await compactVerify(idTokenHint, publicKey, { algorithms: ['RS256'] });
+          const claims = JSON.parse(new TextDecoder().decode(payload));
+          if (
+            claims &&
+            typeof claims === 'object' &&
+            claims.iss === issuer &&
+            typeof claims.email === 'string' &&
+            claims.email.length > 0 &&
+            claims.aud !== 'broker-session' &&
+            !(Array.isArray(claims.aud) && claims.aud.includes('broker-session'))
+          ) {
+            logoutEmail = claims.email;
           }
-        } catch (e) {
-          console.warn('[Logout] Failed to parse id_token_hint:', e);
+        } catch {
+          // Ignore invalid, malformed, or unverifiable id_token_hint
         }
       }
 
       if (!logoutEmail) {
-        try {
-          const logoutCookies = request.headers.get('Cookie') || '';
-          const logoutSessionMatch = logoutCookies.match(/user_session=([^;]+)/);
-          if (logoutSessionMatch) {
-            const cookieData = JSON.parse(decodeURIComponent(logoutSessionMatch[1]));
-            logoutEmail = cookieData.email as string | undefined;
-            console.log(`[Logout] Extracted email from session cookie: ${logoutEmail}`);
-          } else {
-            console.warn('[Logout] No user_session cookie found in request.');
+        const logoutCookies = request.headers.get('Cookie') || '';
+        const logoutSessionMatch = logoutCookies.match(/(?:^|;\s*)user_session=([^;]+)/);
+        if (logoutSessionMatch) {
+          const verified = await verifySessionCookie(
+            env.BROKER_PRIVATE_KEY_JWK,
+            logoutSessionMatch[1].trim(),
+            issuer
+          );
+          if (verified) {
+            logoutEmail = verified.email;
           }
-        } catch (e) {
-          console.warn('[Logout] Failed to parse session cookie:', e);
         }
       }
 
@@ -858,23 +866,24 @@ export default {
               ...tokenIds.map(id => env.SESSIONS_KV.delete(`access_token:${id}`)),
               env.SESSIONS_KV.delete(userTokensKey)
             ]);
-            console.log(`[Logout] Successfully purged ${tokenIds.length} tokens for ${logoutEmail}`);
+            console.log(`[Logout] Successfully purged ${tokenIds.length} tokens`);
           } catch (e) {
             console.error('[Logout] Error purging user tokens from KV:', e);
           }
         } else {
-          console.log(`[Logout] No KV index found for ${logoutEmail}. User may have already logged out or session expired.`);
+          console.log('[Logout] No KV index found. User may have already logged out or session expired.');
         }
+
+        ctx.waitUntil(logEvent(env, request, {
+          event: 'logout',
+          identifier: logoutEmail,
+          status: 'success'
+        }));
       } else {
-        console.error('[Logout] CRITICAL: Could not identify user email. KV entries will NOT be purged. Ensure downstream app sends id_token_hint or browser sends cookies.');
+        console.warn('[Logout] No verified session cookie or id_token_hint; skipping token purge and audit log.');
       }
 
       const clearCookie = 'user_session=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0';
-      ctx.waitUntil(logEvent(env, request, {
-        event: 'logout',
-        identifier: logoutEmail,
-        status: 'success'
-      }));
 	  
       if (postLogoutRedirectUri) {
         const allClients = await env.DB.prepare('SELECT redirect_uris FROM clients WHERE is_active = 1').all<{ redirect_uris: string }>();

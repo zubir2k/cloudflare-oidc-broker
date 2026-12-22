@@ -274,7 +274,7 @@ Entries are stored in the `audit_logs` D1 table:
 - A **masked** identifier only (for example `z***@g***.com`; MyDigital ID references show just the first and last character of the hashed value), never the raw email address or NRIC
 - Client country code and IP address: IPv4 as received from Cloudflare, IPv6 truncated to its /64 prefix (the device-specific part is dropped)
 
-Request-derived fields have control characters removed and are length-capped before insert, so crafted values cannot forge log lines. Entries older than 90 days are deleted by a daily Cron Trigger; the `[triggers]` block in `wrangler.toml.example` must be present in your `wrangler.toml` or nothing is purged.
+Request-derived fields have control characters removed and are length-capped before insert, so crafted values cannot forge log lines. Logout events are recorded only when the session cookie or `id_token_hint` is cryptographically verified. Entries older than 90 days are deleted by a daily Cron Trigger; the `[triggers]` block in `wrangler.toml.example` must be present in your `wrangler.toml` or nothing is purged.
 
 **Upgrading an existing deployment:** `schema.sql` is idempotent, so re-run it to create the table and indexes, add the `[triggers]` block, then redeploy:
 
