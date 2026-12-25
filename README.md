@@ -300,7 +300,7 @@ Compatibility with one deployment does not guarantee compatibility with every ve
 
 The broker has been tested using the official OpenID Foundation Conformance Suite for the Basic OP profile.
 
-[View the public Basic OP test plan](https://www.certification.openid.net/plan-detail.html?plan=wCGJeSQHOEVT2)
+[View the public Basic OP test plan](https://zubirco.de/oidf-conformance)
 
 Passing the selected tests is evidence of the protocol behaviors covered by the test plan. It is not the same as OpenID certification and does not guarantee overall security, production readiness, regulatory compliance, or correct deployment configuration.
 
